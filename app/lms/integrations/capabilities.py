@@ -14,4 +14,3 @@ class IntegrationCapabilities:
     course_discovery: bool = False
     assignment_scan: bool = False
     inspection: bool = False
-    

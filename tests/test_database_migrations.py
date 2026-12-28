@@ -507,7 +507,7 @@ def test_database_upgrade_cli_creates_verified_backup(
     assert "Student ID: legacy-owner" in output
     assert "Verified backup:" in output
 
-    
+
     backups = sorted(
     database_path.parent.glob(
         "assignments.pre-multistudent-*.db"
