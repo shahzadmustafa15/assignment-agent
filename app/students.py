@@ -1,3 +1,4 @@
+
 """Multi-student account registry."""
 
 from dataclasses import dataclass
@@ -5,6 +6,10 @@ from datetime import datetime, timezone
 import re
 
 from app.database import Database
+from app.student_integrations import (
+    _insert_student_integration,
+    validate_integration_id,
+)
 
 
 @dataclass(frozen=True)
@@ -12,51 +17,63 @@ class Student:
     id: str
     name: str
     email: str
-    session_path: str
     enabled: bool = True
-    auth_status: str = "UNKNOWN"
-    last_scan_at: str | None = None
 
 
 def make_student_id(name: str) -> str:
+    if not isinstance(name, str):
+        raise ValueError("Student name must be a string.")
+
     value = name.strip().casefold()
     value = re.sub(r"[^a-z0-9]+", "-", value)
+
     return value.strip("-")
 
 
 def validate_student_id(student_id: str) -> str:
-    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", student_id):
-        raise ValueError("Student ID must contain lowercase letters, digits and single hyphens.")
+    if (
+        not isinstance(student_id, str)
+        or not re.fullmatch(
+            r"[a-z0-9]+(?:-[a-z0-9]+)*",
+            student_id,
+        )
+    ):
+        raise ValueError(
+            "Student ID must contain lowercase letters, digits "
+            "and single hyphens."
+        )
+
     return student_id
 
 
-def student_session_path(student, project_root):
-    """Reject shared or redirected paths rather than crossing student sessions."""
-    from pathlib import Path
-    from app.lms.base import LMSError
-    validate_student_id(student.id)
-    path = Path(student.session_path)
-    if not path.is_absolute():
-        path = project_root / path
-    expected = project_root / 'credentials' / 'students' / student.id
-    if (path.parent != expected or path.name != 'bahria_storage_state.json'
-            or any(p.is_symlink() for p in (path, *path.parents))):
-        raise LMSError("Student session must use that student's isolated credentials directory.")
-    return path
-
-
 def validate_email(email: str) -> str:
+    if not isinstance(email, str):
+        raise ValueError("Invalid email address")
+
     email = email.strip()
 
-    if not re.fullmatch(
+    pattern = (
         r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
         r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?"
-        r"\.[A-Za-z]{2,}",
-        email,
-    ):
+        r"\.[A-Za-z]{2,}"
+    )
+
+    if not re.fullmatch(pattern, email):
         raise ValueError("Invalid email address")
 
     return email
+
+
+def _student_from_row(row) -> Student | None:
+    if row is None:
+        return None
+
+    return Student(
+        id=row["id"],
+        name=row["name"],
+        email=row["email"],
+        enabled=bool(row["enabled"]),
+    )
 
 
 def add_student(
@@ -65,11 +82,15 @@ def add_student(
     email: str,
     student_id: str | None = None,
 ) -> Student:
+    """Create a student and default Bahria connection atomically."""
+
+    if not isinstance(name, str):
+        raise ValueError("Student name is required.")
 
     name = " ".join(name.split())
 
     if not name:
-        raise ValueError("Student name is required")
+        raise ValueError("Student name is required.")
 
     email = validate_email(email)
 
@@ -77,6 +98,7 @@ def add_student(
 
     if not student_id:
         raise ValueError("Could not create student ID")
+
     validate_student_id(student_id)
 
     session_path = (
@@ -92,10 +114,8 @@ def add_student(
             (student_id,),
         ).fetchone()
 
-        if existing:
-            raise ValueError(
-                f"Student ID already exists: {student_id}"
-            )
+        if existing is not None:
+            raise ValueError(f"Student ID already exists: {student_id}")
 
         connection.execute(
             """
@@ -103,32 +123,43 @@ def add_student(
                 id,
                 name,
                 email,
-                session_path,
                 enabled,
-                auth_status,
                 created_at,
                 updated_at
             )
-            VALUES (?, ?, ?, ?, 1, 'UNKNOWN', ?, ?)
+            VALUES (?, ?, ?, 1, ?, ?)
             """,
             (
                 student_id,
                 name,
                 email,
-                session_path,
                 now,
                 now,
             ),
         )
 
-    return get_student(database, student_id)
+        # The default connection uses this same transaction.
+        # If its insertion fails, the student insertion rolls back too.
+        _insert_student_integration(
+            connection,
+            student_id=student_id,
+            integration_id="bahria",
+            session_path=session_path,
+            now=now,
+        )
+
+    student = get_student(database, student_id)
+
+    if student is None:
+        raise RuntimeError("Student creation did not persist.")
+
+    return student
 
 
 def get_student(
     database: Database,
     student_id: str,
 ) -> Student | None:
-
     with database._connect() as connection:
         row = connection.execute(
             """
@@ -136,32 +167,17 @@ def get_student(
                 id,
                 name,
                 email,
-                session_path,
-                enabled,
-                auth_status,
-                last_scan_at
+                enabled
             FROM students
             WHERE id = ?
             """,
             (student_id,),
         ).fetchone()
 
-    if row is None:
-        return None
-
-    return Student(
-        id=row["id"],
-        name=row["name"],
-        email=row["email"],
-        session_path=row["session_path"],
-        enabled=bool(row["enabled"]),
-        auth_status=row["auth_status"],
-        last_scan_at=row["last_scan_at"],
-    )
+    return _student_from_row(row)
 
 
 def list_students(database: Database) -> list[Student]:
-
     with database._connect() as connection:
         rows = connection.execute(
             """
@@ -169,63 +185,10 @@ def list_students(database: Database) -> list[Student]:
                 id,
                 name,
                 email,
-                session_path,
-                enabled,
-                auth_status,
-                last_scan_at
+                enabled
             FROM students
             ORDER BY name, id
             """
         ).fetchall()
 
-    return [
-        Student(
-            id=row["id"],
-            name=row["name"],
-            email=row["email"],
-            session_path=row["session_path"],
-            enabled=bool(row["enabled"]),
-            auth_status=row["auth_status"],
-            last_scan_at=row["last_scan_at"],
-        )
-        for row in rows
-    ]
-
-
-def set_auth_status(
-    database: Database,
-    student_id: str,
-    status: str,
-) -> None:
-
-    allowed = {
-        "UNKNOWN",
-        "ACTIVE",
-        "EXPIRED",
-        "LOGIN_REQUIRED",
-    }
-
-    if status not in allowed:
-        raise ValueError("Invalid authentication status")
-
-    now = datetime.now(timezone.utc).isoformat()
-
-    with database._connect() as connection:
-        result = connection.execute(
-            """
-            UPDATE students
-            SET auth_status = ?,
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                status,
-                now,
-                student_id,
-            ),
-        )
-
-        if result.rowcount == 0:
-            raise ValueError(
-                f"Unknown student: {student_id}"
-            )
+    return [_student_from_row(row) for row in rows]

@@ -9,8 +9,11 @@ import logging
 import os
 import re
 import sqlite3
+from datetime import datetime, timezone
 
 from app.models import LOCAL_TIMEZONE, Status, utc_now
+class DisabledStudentNotificationError(ValueError):
+    """Raised when a notification belongs to a disabled or missing student."""
 
 LOG = logging.getLogger(__name__)
 KINDS = {
@@ -38,7 +41,7 @@ def student_recipient(connection, student_id):
     ).fetchone()
 
     if row is None:
-        raise ValueError(
+        raise DisabledStudentNotificationError(
             f"Enabled student not found: {student_id}"
         )
 
@@ -50,7 +53,6 @@ def student_recipient(connection, student_id):
         )
 
     return address
-
 
 def initialize_events(connection):
     connection.execute('''CREATE TABLE IF NOT EXISTS notification_events (
@@ -66,8 +68,36 @@ def initialize_events(connection):
             ('pending','attempted','sent','failed','cancelled')),
         attempted_at TEXT,
         sent_at TEXT,
+        created_at TEXT NOT NULL DEFAULT '',
+        recipient_email TEXT,
+        gmail_message_id TEXT,
+        error_type TEXT,
+        error_message TEXT,
         PRIMARY KEY(event_key, channel)
     )''')
+
+    # Upgrade databases created with the older notification schema.
+    existing_columns = {
+        row["name"]
+        for row in connection.execute(
+            "PRAGMA table_info(notification_events)"
+        )
+    }
+
+    missing_columns = {
+        "created_at": "TEXT NOT NULL DEFAULT ''",
+        "recipient_email": "TEXT",
+        "gmail_message_id": "TEXT",
+        "error_type": "TEXT",
+        "error_message": "TEXT",
+    }
+
+    for column, definition in missing_columns.items():
+        if column not in existing_columns:
+            connection.execute(
+                f"ALTER TABLE notification_events "
+                f"ADD COLUMN {column} {definition}"
+            )
 
 
 def enqueue_assignment(
@@ -323,10 +353,22 @@ def deliver_pending(database, now=None, *, event_types=None):
                     if not valid:
                         connection.execute("UPDATE notification_events SET state='cancelled' WHERE event_key=? AND channel='gmail'", (key,))
                         continue
-                address = student_recipient(
-                    connection,
-                    event['student_id'],
-                )
+
+                try:
+                    address = student_recipient(
+                        connection,
+                        event['student_id'],
+                    )
+                except DisabledStudentNotificationError:
+                    connection.execute(
+                        """
+                        UPDATE notification_events
+                        SET state='cancelled'
+                        WHERE event_key=? AND channel='gmail'
+                        """,
+                        (key,),
+                    )
+                    continue
 
                 html_body = None
 
@@ -471,7 +513,10 @@ def deliver_pending(database, now=None, *, event_types=None):
                     ),
                 )
     except (OSError, sqlite3.Error, ValueError):
-        LOG.warning('Gmail notification event storage failed (details redacted); desktop delivery remains independent.')
+        LOG.warning(
+            'Gmail notification event storage failed '
+            '(details redacted); desktop delivery remains independent.'
+        )
 
 
 def notify_due(database, now):
@@ -561,7 +606,7 @@ def notify_auth_expired(
             ).fetchone()
 
             if latest:
-                from datetime import datetime
+                # from datetime import datetime
 
                 if (
                     now
@@ -583,17 +628,19 @@ def notify_auth_expired(
                     event_key,
                     student_id,
                     channel,
-                    event_type
+                    event_type,
+                    created_at
                 )
-                VALUES (?, ?, 'gmail', 'LMS_AUTH_EXPIRED')
+                VALUES (?, ?, 'gmail', 'LMS_AUTH_EXPIRED',?)
                 """,
                 (
                     key,
                     student_id,
+                    datetime.fromtimestamp(now,timezone.utc).isoformat()
                 ),
             )
 
-        from datetime import datetime, timezone
+        # from datetime import datetime, timezone
 
         deliver_pending(
             database,

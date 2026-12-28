@@ -54,6 +54,7 @@ class Assignment:
     id: int | None = None
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+    integration_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.student_id, str) or not self.student_id.strip():
@@ -65,22 +66,34 @@ class Assignment:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{name} must be non-empty text")
             object.__setattr__(self, name, " ".join(value.split()))
+
         for name in ("teacher", "description"):
             if not isinstance(getattr(self, name), str):
                 raise ValueError(f"{name} must be text")
+
         for name in ("lms_url", "external_message_id"):
             value = getattr(self, name)
             if value is not None:
                 if not isinstance(value, str):
                     raise ValueError(f"{name} must be text or None")
                 object.__setattr__(self, name, value.strip() or None)
+
         object.__setattr__(self, "source", Source(self.source))
         object.__setattr__(self, "status", Status(self.status))
+
         if type(self.needs_review) is not bool:
             raise ValueError("needs_review must be a boolean")
+
         for name in ("uploaded_at", "deadline", "created_at", "updated_at"):
             value = getattr(self, name)
             if value is None and name in ("created_at", "updated_at"):
                 raise ValueError(f"{name} is required")
             if value is not None:
                 object.__setattr__(self, name, aware_utc(value))
+
+        if self.integration_id is not None:
+            if self.source is not Source.LMS:
+                raise ValueError("integration_id is only valid for LMS assignments")
+            if not isinstance(self.integration_id, str) or not self.integration_id.strip():
+                raise ValueError("integration_id must be a non-empty string")
+            object.__setattr__(self, "integration_id", self.integration_id.strip())

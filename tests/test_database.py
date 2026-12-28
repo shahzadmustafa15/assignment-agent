@@ -141,3 +141,85 @@ def test_invalid_model(changes):
 def test_naive_overdue_clock_rejected(database):
     with pytest.raises(ValueError):
         database.mark_overdue(datetime(2030, 1, 1))
+
+
+def test_legacy_single_student_database_requires_explicit_upgrade(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "legacy.db"
+
+    with sqlite3.connect(path) as connection:
+        connection.executescript("""
+            CREATE TABLE assignments (
+                id INTEGER PRIMARY KEY,
+                course TEXT NOT NULL,
+                title TEXT NOT NULL,
+                teacher TEXT NOT NULL,
+                description TEXT NOT NULL,
+                uploaded_at TEXT,
+                deadline TEXT,
+                lms_url TEXT,
+                source TEXT NOT NULL
+                    CHECK(source IN ('gmail', 'lms', 'manual')),
+                external_message_id TEXT,
+                status TEXT NOT NULL
+                    CHECK(status IN (
+                        'NEW', 'REVIEWED', 'IN_PROGRESS',
+                        'READY_TO_SUBMIT', 'SUBMITTED', 'OVERDUE'
+                    )),
+                needs_review INTEGER NOT NULL
+                    CHECK(needs_review IN (0, 1)),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                course_key TEXT NOT NULL,
+                title_key TEXT NOT NULL,
+                deadline_key TEXT NOT NULL,
+                UNIQUE(course_key, title_key, deadline_key)
+            );
+
+            CREATE TABLE gmail_messages (
+                message_id TEXT PRIMARY KEY,
+                assignment_id INTEGER REFERENCES assignments(id)
+                    ON DELETE SET NULL,
+                subject TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                received_at TEXT,
+                outcome TEXT NOT NULL
+                    CHECK(outcome IN ('created', 'duplicate', 'ignored')),
+                processed_at TEXT NOT NULL,
+                notified_at TEXT
+            );
+
+            INSERT INTO assignments VALUES (
+                42, 'Synthetic CS', 'Legacy assignment',
+                'Test teacher', 'Synthetic test record',
+                NULL, NULL, NULL, 'manual', NULL,
+                'NEW', 1, '2030-01-01', '2030-01-01',
+                'synthetic cs', 'legacy assignment', ''
+            );
+
+            INSERT INTO gmail_messages VALUES (
+                'legacy-message-001', 42, 'Synthetic subject',
+                'sender@example.invalid', NULL, 'created',
+                '2030-01-01', NULL
+            );
+        """)
+
+    with pytest.raises(RuntimeError, match="database-upgrade"):
+        Database(path)
+
+    with sqlite3.connect(path) as connection:
+        assignment = connection.execute(
+            "SELECT id, title FROM assignments WHERE id = 42"
+        ).fetchone()
+        message = connection.execute(
+            "SELECT message_id, assignment_id FROM gmail_messages"
+        ).fetchone()
+        students_table = connection.execute("""
+            SELECT name FROM sqlite_master
+            WHERE type = 'table' AND name = 'students'
+        """).fetchone()
+
+    assert assignment == (42, "Legacy assignment")
+    assert message == ("legacy-message-001", 42)
+    assert students_table is None

@@ -1,8 +1,7 @@
 from datetime import datetime
 from unittest.mock import Mock
-
 import pytest
-
+from app.students import add_student
 from app.assignment_report import SUBJECT, build_report
 from app.database import Database
 from app.gmail_auth import GmailError
@@ -18,7 +17,7 @@ NOW = datetime(2026, 9, 24, 12, tzinfo=LOCAL_TIMEZONE)
 @pytest.fixture
 def email(monkeypatch):
     monkeypatch.setenv('ALERT_EMAIL', 'report@example.com')
-    send = Mock()
+    send = Mock(return_value="test-gmail-message-id")
     monkeypatch.setattr('app.email_notifications.send_email', send)
     return send
 
@@ -87,10 +86,21 @@ def test_refuses_incomplete_report(scanner, problem):
 @pytest.fixture
 def report_scan(setup, monkeypatch):
     settings, local, old_table, fetch, factory, notifier, clock, run = setup
+
+    database = Database(local.database_path)
+    add_student(
+        database,
+        'Test Student',
+        'student@example.edu',
+        'shahzad',
+    )
+
     found = [course(name, 'c' + str(i)) for i, name in enumerate(NAMES)]
     monkeypatch.setattr(courses, 'discover_courses', Mock(return_value=found))
+
     fetch_course = Mock(side_effect=lambda context, c: table(c.name))
     monkeypatch.setattr(courses, 'fetch_course_table', fetch_course)
+
     return local, notifier, run, fetch_course
 
 
@@ -145,7 +155,7 @@ def test_auth_failure_report_sends_no_other_email(report_scan, email):
 
 def test_report_busy_does_not_claim_success(report_scan, email):
     local, _, run, _ = report_scan
-    with background.scan_lock(local.data_dir):
+    with background.scan_lock(local.data_dir.parent / 'credentials'):
         assert run(report_email=True) == 1
     email.assert_not_called()
 
@@ -176,9 +186,20 @@ def test_report_retains_full_title_comments_and_verified_link(tmp_path):
     records, errors = parse_assignment_table(value)
     link = 'https://lms.bahria.edu.pk/Student/Assignments.php'
     records[0] = replace(records[0], assignment=replace(records[0].assignment, lms_url=link))
-    result = scan_records(records, errors, tmp_path / 'report.db', Mock(),
+
+    database = Database(tmp_path / 'report.db')
+    add_student(
+        database,
+        'Test Student',
+        'student@example.edu',
+        'shahzad',
+    )
+
+    result = scan_records(records, errors, database.path, Mock(),
                           notify=False, report_details=True)
+
     row = result['reports'][0]
+
     assert row['Title'] == value['rows'][0][1]['text'].strip()
     assert row['Returned comments'] == value['rows'][0][5]['text']
     assert row['LMS URL'] == link

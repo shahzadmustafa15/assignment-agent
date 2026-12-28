@@ -28,6 +28,27 @@ def display(value) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Local assignment records (Asia/Karachi)")
     commands = parser.add_subparsers(dest="command")
+
+    database_upgrade = commands.add_parser(
+        "database-upgrade",
+        help="Migrate a legacy single-student database",
+    )
+    database_upgrade.add_argument("--name", required=True, help="Legacy student name")
+    database_upgrade.add_argument("--email", required=True, help="Legacy student notification email")
+    database_upgrade.add_argument("--student-id", help="Optional legacy student ID")
+
+    commands.add_parser(
+        "database-upgrade-integration-identity",
+        help="Add integration identity to assignments and LMS records",
+    )
+    commands.add_parser(
+        "database-upgrade-student-integrations",
+        help="Create per-student LMS integration records",
+    )
+    commands.add_parser(
+        "database-upgrade-student-schema",
+        help="Remove obsolete LMS connection columns from students",
+    )
     for name, help_text in (
         ("assignments", "List all assignments"),
         ("new", "List assignments with status NEW"),
@@ -149,6 +170,73 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "lms-scan" and args.configure_background and args.dry_run:
         parser.error("--configure-background cannot be combined with --dry-run")
     try:
+        if args.command in (
+            "database-upgrade",
+            "database-upgrade-integration-identity",
+            "database-upgrade-student-integrations",
+            "database-upgrade-student-schema",
+        ):
+            from app.database_migrations import (
+                DatabaseMigrationError,
+                upgrade_legacy_database_with_backup,
+                upgrade_integration_identity_database_with_backup,
+                upgrade_student_integrations_database_with_backup,
+                upgrade_student_schema_database_with_backup,
+            )
+
+            settings = load_settings()
+            database_path = settings.database_path
+
+            try:
+                if args.command == "database-upgrade":
+                    result = upgrade_legacy_database_with_backup(
+                        database_path,
+                        name=args.name,
+                        email=args.email,
+                        student_id=args.student_id,
+                    )
+                    print("Database upgrade completed successfully.")
+                    print(f"Assignments migrated: {result['assignment_count']}")
+                    print(f"Student ID: {result['student_id']}")
+
+                elif args.command == "database-upgrade-integration-identity":
+                    result = upgrade_integration_identity_database_with_backup(
+                        database_path
+                    )
+                    print("Integration identity migration completed successfully.")
+                    print(f"Assignments preserved: {result['assignment_count']}")
+                    print(f"LMS records preserved: {result['lms_record_count']}")
+                    print(f"Gmail messages preserved: {result['gmail_message_count']}")
+                    print(f"Integration ID: {result['integration_id']}")
+
+                elif args.command == "database-upgrade-student-integrations":
+                    result = upgrade_student_integrations_database_with_backup(
+                        database_path
+                    )
+                    print("Student integrations migration completed successfully.")
+                    print(f"Students migrated: {result['student_count']}")
+                    print(f"Connections created: {result['integration_count']}")
+                    print(f"Default integration: {result['integration_id']}")
+
+                else:
+                    result = upgrade_student_schema_database_with_backup(
+                        database_path
+                    )
+                    print("Student schema cleanup completed successfully.")
+                    print(f"Students preserved: {result['student_count']}")
+                    print(f"Connections preserved: {result['integration_count']}")
+                    print(
+                        "Removed columns: "
+                        + ", ".join(result["removed_columns"])
+                    )
+
+                print(f"Verified backup: {result['backup_path']}")
+                return 0
+
+            except DatabaseMigrationError as exc:
+                print(f"Database migration failed: {exc}", file=sys.stderr)
+                return 1
+
         if args.command == "email-assignment-report":
             from app.assignment_report import email_assignment_report
             return email_assignment_report()
@@ -271,16 +359,16 @@ def main(argv: list[str] | None = None) -> int:
 
         elif args.command == "student-scan":
             from pathlib import Path
-            import json
 
-            from app.students import get_student, student_session_path
+            from app.students import get_student
+            from app.student_integrations import (
+                get_student_integration,
+                student_integration_session_path,
+            )
             from app.lms.base import LMSSettings
             from app.lms.background import run_background
 
-            student = get_student(
-                database,
-                args.student_id,
-            )
+            student = get_student(database, args.student_id)
 
             if student is None:
                 raise ValueError(
@@ -292,24 +380,40 @@ def main(argv: list[str] | None = None) -> int:
                     f"Student is disabled: {student.id}"
                 )
 
-            project_root = (
-                Path(__file__).resolve().parent.parent
+            integration = get_student_integration(
+                database,
+                student.id,
+                "bahria",
             )
 
-            state_path = student_session_path(student, project_root)
+            if integration is None:
+                raise ValueError(
+                    f"Bahria integration is not configured for student: {student.id}"
+                )
+
+            if not integration.enabled:
+                raise ValueError(
+                    f"Bahria integration is disabled for student: {student.id}"
+                )
+
+            project_root = Path(__file__).resolve().parent.parent
+
+            state_path = student_integration_session_path(
+                integration,
+                project_root,
+            )
 
             portal_path = state_path.with_name(
                 "bahria_portal.json"
             )
 
             try:
-                portal_data = json.loads(
-                    portal_path.read_text()
-                ) if portal_path.exists() else {}
-                portal_url = portal_data.get(
-                    "portal_url",
-                    "",
+                portal_data = (
+                    json.loads(portal_path.read_text())
+                    if portal_path.exists()
+                    else {}
                 )
+                portal_url = portal_data.get("portal_url", "")
             except (
                 OSError,
                 ValueError,
@@ -328,7 +432,7 @@ def main(argv: list[str] | None = None) -> int:
             settings_for_student = LMSSettings(
                 portal_url=portal_url.strip(),
                 state_path=state_path,
-                profile_path=state_path.with_name('browser-profile'),
+                profile_path=state_path.with_name("browser-profile"),
             )
 
             print(
@@ -347,9 +451,13 @@ def main(argv: list[str] | None = None) -> int:
 
         elif args.command == "student-auth":
             from pathlib import Path
-            import json
 
-            from app.students import get_student, set_auth_status, student_session_path
+            from app.students import get_student
+            from app.student_integrations import (
+                get_student_integration,
+                student_integration_session_path,
+                set_student_integration_auth_status,
+            )
             from app.lms.base import LMSSettings
             from app.lms.bahria import BahriaLMSAdapter
 
@@ -360,12 +468,29 @@ def main(argv: list[str] | None = None) -> int:
                     f"Unknown student: {args.student_id}"
                 )
 
+            integration = get_student_integration(
+                database,
+                student.id,
+                "bahria",
+            )
+
+            if integration is None:
+                raise ValueError(
+                    f"Bahria integration is not configured for student: {student.id}"
+                )
+
+            if not integration.enabled:
+                raise ValueError(
+                    f"Bahria integration is disabled for student: {student.id}"
+                )
+
             project_root = Path(__file__).resolve().parent.parent
 
-            state_path = student_session_path(student, project_root)
+            state_path = student_integration_session_path(
+                integration,
+                project_root,
+            )
 
-            # Keep each student's portal configuration next to
-            # that student's private browser state.
             portal_path = state_path.with_name(
                 "bahria_portal.json"
             )
@@ -374,13 +499,12 @@ def main(argv: list[str] | None = None) -> int:
 
             if portal_path.exists():
                 try:
-                    data = json.loads(
-                        portal_path.read_text()
-                    )
+                    data = json.loads(portal_path.read_text())
                     value = data.get("portal_url", "")
 
                     if isinstance(value, str):
                         portal_url = value.strip()
+
                 except (
                     OSError,
                     ValueError,
@@ -394,7 +518,7 @@ def main(argv: list[str] | None = None) -> int:
             settings_for_student = LMSSettings(
                 portal_url=portal_url,
                 state_path=state_path,
-                profile_path=state_path.with_name('browser-profile'),
+                profile_path=state_path.with_name("browser-profile"),
             )
 
             print(
@@ -412,18 +536,34 @@ def main(argv: list[str] | None = None) -> int:
                 "store their password."
             )
 
-            adapter = BahriaLMSAdapter(
-                settings_for_student
+            adapter = BahriaLMSAdapter(settings_for_student)
+
+            from app.lms.background import (
+                scan_lock,
+                clear_auth_notice,
             )
 
-            from app.lms.background import scan_lock, clear_auth_notice
             with scan_lock(state_path.parent) as acquired:
                 if not acquired:
-                    raise LMSError('This student has an active scan or authentication browser; retry after it finishes.')
-                result = adapter.run("lms-auth", configure_background=True)
+                    raise LMSError(
+                        "This student has an active scan or "
+                        "authentication browser; retry after it finishes."
+                    )
+
+                result = adapter.run(
+                    "lms-auth",
+                    configure_background=True,
+                )
+
                 if result == 0:
                     clear_auth_notice(settings, student.id)
-                    set_auth_status(database, student.id, "ACTIVE")
+
+                    set_student_integration_auth_status(
+                        database,
+                        student.id,
+                        integration.integration_id,
+                        "ACTIVE",
+                    )
 
             if result == 0:
                 print(
@@ -431,10 +571,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"{student.id}"
                 )
 
-                print(
-                    f"Session: "
-                    f"{student.session_path}"
-                )
+                print(f"Session: {integration.session_path}")
 
                 return 0
 
@@ -442,6 +579,7 @@ def main(argv: list[str] | None = None) -> int:
 
         elif args.command == "student-list":
             from app.students import list_students
+            from app.student_integrations import get_student_integration
 
             students = list_students(database)
 
@@ -452,18 +590,35 @@ def main(argv: list[str] | None = None) -> int:
             for student in students:
                 state = "enabled" if student.enabled else "disabled"
 
+                integration = get_student_integration(
+                    database,
+                    student.id,
+                    "bahria",
+                )
+
+                if integration is None:
+                    connection_state = "not configured"
+                    auth_status = "UNKNOWN"
+                else:
+                    connection_state = (
+                        "connected" if integration.enabled else "disabled"
+                    )
+                    auth_status = integration.auth_status
+
                 print(
                     f"{student.id} | "
                     f"{student.name} | "
                     f"{student.email} | "
                     f"{state} | "
-                    f"auth={student.auth_status}"
+                    f"bahria={connection_state} | "
+                    f"auth={auth_status}"
                 )
 
             return 0
 
         elif args.command == "student-add":
             from app.students import add_student
+            from app.student_integrations import get_student_integration
 
             name = args.name
 
@@ -492,14 +647,24 @@ def main(argv: list[str] | None = None) -> int:
                 student_id=args.student_id,
             )
 
+            integration = get_student_integration(
+                database,
+                student.id,
+                "bahria",
+            )
+
             print("Student added successfully.")
             print(f"ID: {student.id}")
             print(f"Name: {student.name}")
             print(f"Email: {student.email}")
-            print(f"Auth status: {student.auth_status}")
-            print(f"Session: {student.session_path}")
+
+            if integration is not None:
+                print(f"Bahria integration: {'enabled' if integration.enabled else 'disabled'}")
+                print(f"Auth status: {integration.auth_status}")
+                print(f"Session: {integration.session_path}")
 
             return 0
+
 
         elif args.command == "delete":
             assignment = database.get_assignment(args.assignment_id)

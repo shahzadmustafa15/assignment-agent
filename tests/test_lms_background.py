@@ -13,6 +13,7 @@ from app.lms.extraction import HEADERS
 from app.lms.session import save_state
 from app.models import Status
 from app.notifier import NotificationError
+from app.students import add_student, get_student
 
 
 @pytest.fixture
@@ -33,9 +34,33 @@ def setup(tmp_path, monkeypatch):
     factory.return_value.__enter__.return_value.chromium.launch.return_value.new_context.return_value.storage_state.return_value = {'cookies': [], 'origins': []}
     notifier = Mock()
     now = [1_800_000_000.0]
+
     def run(**kwargs):
-        return background.run_background(settings, local, notifier=notifier,
-                    playwright_factory=factory, clock=lambda: now[0], **kwargs)
+        if (
+            not kwargs.get('dry_run', False)
+            and settings.state_path.exists()
+        ):
+            database = Database(local.database_path)
+
+            if get_student(database, 'shahzad') is None:
+                add_student(
+                    database,
+                    'Test Student',
+                    'student@example.edu',
+                    'shahzad',
+                )
+
+            kwargs.setdefault('student_id', 'shahzad')
+
+        return background.run_background(
+            settings,
+            local,
+            notifier=notifier,
+            playwright_factory=factory,
+            clock=lambda: now[0],
+            **kwargs,
+        )
+
     return settings, local, table, fetch, factory, notifier, now, run
 
 
@@ -76,32 +101,34 @@ def test_background_metadata_update_not_new(setup, capsys):
 def test_expired_auth_exits_safely_and_cooldown_skips_network(setup):
     settings, local, table, fetch, factory, notifier, now, run = setup
     fetch.side_effect = background.AuthExpired('secret must not be printed')
-    assert run() == 0
-    assert not local.database_path.exists()
+    assert run() == 1
     assert notifier.send.call_args.args[0] == 'Bahria LMS login required'
     now[0] += 1800
     factory.reset_mock()
-    assert run() == 0
+    assert run() == 1
     factory.assert_not_called()
     notifier.send.assert_called_once()
     assert fetch.call_count == 1
     now[0] += background.AUTH_COOLDOWN
-    assert run() == 0
+    assert run() == 1
     assert fetch.call_count == 2 and notifier.send.call_count == 2
 
 
 def test_restored_auth_resets_cooldown(setup):
     settings, local, table, fetch, factory, notifier, now, run = setup
     fetch.side_effect = background.AuthExpired()
-    assert run() == 0
+    assert run() == 1
     save_state(settings.state_path, {'cookies': [], 'origins': [], 'renewed': True})
     fetch.side_effect = None
     now[0] += 60
     assert run() == 0
-    assert json.loads((local.data_dir / 'lms-auth-notice.json').read_text()) == {}
+    # assert json.loads((local.data_dir / 'lms-auth-notice.json').read_text()) == {}
+    assert json.loads(
+    background.auth_notice_path(local, 'shahzad').read_text()
+    ) == {}
     notifier.reset_mock()
     fetch.side_effect = background.AuthExpired()
-    assert run() == 0
+    assert run() == 1
     notifier.send.assert_called_once()
 
 
@@ -118,8 +145,8 @@ def test_auth_notification_failure_is_bounded(setup):
     settings, local, table, fetch, factory, notifier, now, run = setup
     fetch.side_effect = background.AuthExpired()
     notifier.send.side_effect = NotificationError('unavailable')
-    assert run() == 0
-    assert run() == 0
+    assert run() == 1
+    assert run() == 1
     assert fetch.call_count == notifier.send.call_count == 1
 
 
@@ -150,9 +177,9 @@ def test_background_dry_run_no_db_or_notices(setup):
 
 def test_background_concurrent_scan_skips(setup):
     settings, local, table, fetch, factory, notifier, now, run = setup
-    with background.scan_lock(local.data_dir) as acquired:
+    with background.scan_lock(settings.state_path.parent) as acquired:
         assert acquired
-        assert run() == 0
+        assert run() == 1
     factory.assert_not_called()
 
 
@@ -229,8 +256,9 @@ def test_signin_landing_is_expired(monkeypatch):
 def test_private_auth_notice_and_no_secret_logs(setup, capsys):
     settings, local, table, fetch, factory, notifier, now, run = setup
     fetch.side_effect = background.AuthExpired('cookies=SECRET')
-    assert run() == 0
-    path = local.data_dir / 'lms-auth-notice.json'
+    assert run() == 1
+    # path = local.data_dir / 'lms-auth-notice.json'
+    path = background.auth_notice_path(local, 'shahzad')
     assert path.stat().st_mode & 0o777 == 0o600
     output = capsys.readouterr().out
     assert 'SECRET' not in output
@@ -269,19 +297,19 @@ def test_email_new_event_failure_preserves_lms_scan(setup, monkeypatch, caplog):
 def test_auth_email_uses_existing_cooldown_and_no_dry_run_send(setup, monkeypatch):
     settings, local, table, fetch, factory, notifier, now, run = setup
     monkeypatch.setenv('ALERT_EMAIL', 'alerts@example.com')
-    send = Mock()
+    send = Mock(return_value=None)
     monkeypatch.setattr('app.email_notifications.send_email', send)
     fetch.side_effect = background.AuthExpired('secret')
     assert run(dry_run=True) == 0
     send.assert_not_called()
     assert not local.database_path.exists()
-    assert run() == 0
+    assert run() == 1
     now[0] += 1800
-    assert run() == 0
+    assert run() == 1
     send.assert_called_once()
     assert send.call_args.args[0] == 'Bahria LMS Login Required'
     now[0] += background.AUTH_COOLDOWN
-    assert run() == 0
+    assert run() == 1
     assert send.call_count == 2
 
 
@@ -301,7 +329,7 @@ def test_new_email_independent_of_desktop_failure(setup, monkeypatch):
 def test_new_email_success_no_existing_resend_or_dry_run_email(setup, monkeypatch):
     settings, local, table, fetch, factory, notifier, now, run = setup
     monkeypatch.setenv('ALERT_EMAIL', 'alerts@example.com')
-    send = Mock()
+    send = Mock(return_value=None)
     monkeypatch.setattr('app.email_notifications.send_email', send)
     assert run(dry_run=True) == 0
     send.assert_not_called()
@@ -309,7 +337,7 @@ def test_new_email_success_no_existing_resend_or_dry_run_email(setup, monkeypatc
     assert run() == 0
     assert run() == 0
     send.assert_called_once()
-    assert send.call_args.args[0] == 'New Bahria Assignment — Synthetic course'
+    assert send.call_args.args[0] == 'New Assignment — Lab 03'
 
 
 def test_new_submitted_record_has_no_email(setup, monkeypatch):

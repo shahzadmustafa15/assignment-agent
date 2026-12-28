@@ -11,8 +11,7 @@ from app.models import Assignment
 
 
 @pytest.fixture
-def records():
-    database = Database(load_settings().database_path)
+def records(database):
     target = database.create_assignment(Assignment(course="Synthetic", title="Fee Payment Due Date Passed"))
     other = database.create_assignment(Assignment(course="Synthetic", title="Keep this assignment"))
     return database, target, other

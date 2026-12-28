@@ -65,12 +65,25 @@ def test_submission_alone_insufficient():
     assert 'insufficient' in parsed.metadata['submission_evidence']
 
 
-def test_explicit_submission_file_submitted():
+@pytest.mark.parametrize('status', [
+    'Submitted',
+    'Submission received',
+    'Successfully submitted',
+])
+def test_explicit_affirmative_text_proves_submission(status):
+    parsed = record(table(submission=status))
+    assert parsed.assignment.status is Status.SUBMITTED
+    assert not parsed.assignment.needs_review
+    assert parsed.metadata['submission_evidence'] == 'Explicit affirmative submission status'
+
+
+def test_opaque_submission_file_does_not_prove_submission():
     snapshot = table(submission='Submission')
     snapshot['rows'][0][3]['links'] = [{'href': link(), 'text': 'Submission'}]
     parsed = record(snapshot)
-    assert parsed.assignment.status is Status.SUBMITTED
-    assert 'verified AssignmentSubmissions' in parsed.metadata['submission_evidence']
+    assert parsed.assignment.status is Status.OVERDUE
+    assert parsed.assignment.needs_review
+    assert 'insufficient' in parsed.metadata['submission_evidence']
     assert parsed.metadata['links']['Added Submission'][0]['url'] is None
 
 
@@ -80,20 +93,19 @@ def test_assignment_instruction_file_is_not_submission():
     assert record(snapshot).assignment.status is not Status.SUBMITTED
 
 
-def test_negative_status_conflict_requires_review():
+def test_negative_status_remains_negative_with_opaque_link():
     snapshot = table()
     snapshot['rows'][0][3]['links'] = [{'href': link(), 'text': 'Submission'}]
     parsed = record(snapshot)
-    assert parsed.assignment.status is not Status.SUBMITTED
-    assert 'conflicting' in parsed.metadata['submission_evidence']
+    assert parsed.assignment.status is Status.OVERDUE
+    assert parsed.metadata['submission_evidence'] == 'Explicit no-submission text'
 
 
-def test_instruction_attachment_extracted_without_opaque_key():
+def test_unverified_instruction_attachment_is_not_extracted():
     snapshot = table()
     snapshot['rows'][0][2]['links'] = [{'href': link('Assignment', 'instructions.pdf'), 'text': 'Assignment'}]
     parsed = record(snapshot)
-    assert parsed.metadata['attachments'][0]['filename'] == 'instructions.pdf'
-    assert parsed.metadata['attachments'][0]['endpoint'].endswith('/Student/Download.php')
+    assert parsed.metadata['attachments'] == []
     assert '?k=' not in str(parsed.metadata)
 
 
@@ -217,14 +229,14 @@ def test_ambiguous_identity_not_affected_by_candidates_or_order():
     assert first.startswith('bahria:unresolved:')
 
 
-def test_complete_submitted_assignment_not_review_default():
+def test_opaque_submission_link_keeps_assignment_under_review():
     snapshot = table(submission='Submission')
     snapshot['rows'][0][3]['links'] = [{'href': link(), 'text': 'Submission'}]
     sources(snapshot, [candidate('16 September 2026-09:00 am', 'Actual')])
     parsed = record(snapshot)
-    assert parsed.assignment.status is Status.SUBMITTED
-    assert not parsed.assignment.needs_review
-    assert parsed.metadata['review_reasons'] == []
+    assert parsed.assignment.status is Status.OVERDUE
+    assert parsed.assignment.needs_review
+    assert 'Submission state is uncertain or conflicting.' in parsed.metadata['review_reasons']
 
 
 def test_invalid_explicit_deadline_does_not_choose_secondary():
@@ -236,8 +248,7 @@ def test_invalid_explicit_deadline_does_not_choose_secondary():
 def test_resolved_lms_review_flag_can_clear(database):
     from app.lms.storage import LMSStorage
     from dataclasses import replace
-    snapshot = table(submission='Submission')
-    snapshot['rows'][0][3]['links'] = [{'href': link(), 'text': 'Submission'}]
+    snapshot = table(submission='Submitted')
     incoming = record(snapshot)
     old = database.create_assignment(replace(incoming.assignment, needs_review=True))
     updated, created = LMSStorage(database.path).import_record(incoming)
@@ -272,7 +283,7 @@ def test_review_reasons_clear_in_stored_metadata(database):
     store = LMSStorage(database.path)
     initial, created = store.import_record(record(snapshot))
     assert created and initial.needs_review
-    snapshot['rows'][0][3]['links'] = [{'href': link(), 'text': 'Submission'}]
+    snapshot = table(submission='Submitted')
     updated, created = store.import_record(record(snapshot))
     assert not created and not updated.needs_review
     with database._connect() as connection:
