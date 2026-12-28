@@ -3,6 +3,7 @@
 import pytest
 
 from app.database import Database
+from app.students import add_student
 
 
 @pytest.fixture(autouse=True)
@@ -20,7 +21,16 @@ def isolated_storage(tmp_path, monkeypatch):
 
 @pytest.fixture
 def database(tmp_path):
-    return Database(tmp_path / "data" / "assignments.db")
+    db = Database(tmp_path / "data" / "assignments.db")
+
+    add_student(
+        database=db,
+        name="Test Student",
+        email="student@example.edu",
+        student_id="shahzad",
+    )
+
+    return db
 
 
 @pytest.fixture(autouse=True)

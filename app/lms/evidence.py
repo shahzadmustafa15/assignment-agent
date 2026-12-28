@@ -1,62 +1,50 @@
-"""Verified Bahria download-link evidence; never request or execute these URLs."""
-import base64
-import binascii
+"""Conservative LMS evidence handling.
+
+Bahria Download.php tokens are opaque binary envelopes. Their contents have
+not been verified, so they must never establish submission or attachment data.
+"""
 import re
-from urllib.parse import urljoin, urlsplit, parse_qs
 
 
 def download_evidence(href: str, page_url: str) -> dict | None:
-    """Read the observed Download.php?k= envelope, without storing its opaque key.
+    """Reject opaque download links as unverified evidence.
 
-    Observed fields: numeric prefix, date, category, numeric field, filename,
-    return URL. The numeric fields have not been verified as assignment IDs.
+    Kept for compatibility with existing parser callers. Do not decode,
+    follow, store, or interpret the Download.php token.
     """
-    try:
-        target = urlsplit(urljoin(page_url, href))
-        origin = urlsplit(page_url)
-        if (target.scheme != 'https' or target.hostname != origin.hostname
-                or target.port != origin.port or target.username or target.password
-                or target.path != '/Student/Download.php'):
-            return None
-        query = parse_qs(target.query, strict_parsing=True)
-        if set(query) != {'k'} or len(query['k']) != 1:
-            return None
-        key = query['k'][0]
-        if not key or len(key) > 8192:
-            return None
-        fields = base64.b64decode(key + '=' * (-len(key) % 4), validate=True).decode('utf-8').split(',', 5)
-        if (len(fields) != 6 or not fields[0].isdigit() or not fields[3].isdigit()
-                or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', fields[1])
-                or fields[2] not in {'Assignment', 'AssignmentSubmissions'}):
-            return None
-        filename = fields[4]
-        if (not filename or len(filename) > 255 or re.search(r'[\x00-\x1f/\\]', filename)
-                or filename in {'.', '..'} or not re.search(r'\.[A-Za-z0-9]{1,10}$', filename)):
-            return None
-        return {'category': fields[2], 'filename': filename,
-                'endpoint': target._replace(query='', fragment='').geturl()}
-    except (ValueError, TypeError, UnicodeError, binascii.Error):
-        return None
+    return None
 
 
 def submission_evidence(cell, page_url):
-    text = ' '.join(cell.get('text', '').split())
-    negative = bool(re.search(r'\b(?:no submission|not submitted)\b', text, re.I))
-    files = []
-    for link in cell.get('links', []):
-        if not isinstance(link, dict) or link.get('has_handler'):
-            continue
-        evidence = download_evidence(link.get('href', ''), page_url)
-        if evidence and evidence['category'] == 'AssignmentSubmissions':
-            files.append(evidence)
-    explicit = bool(re.fullmatch(r'(?:submitted|submission received|successfully submitted)(?:\s+on\s+.+)?', text, re.I))
+    """Determine submission only from an explicit textual status."""
+    if not isinstance(cell, dict):
+        return False, 'Malformed submission cell; status cannot be verified', True
+
+    text = ' '.join(str(cell.get('text', '')).split())
+
+    negative = bool(
+        re.search(r'\b(?:no submission|not submitted)\b', text, re.I)
+    )
+    explicit = bool(
+        re.fullmatch(
+            r'(?:submitted|submission received|successfully submitted)'
+            r'(?:\s+on\s+.+)?',
+            text,
+            re.I
+        )
+    )
+
     if negative:
-        return False, 'Explicit no-submission text' + ('; conflicting file evidence requires review' if files else ''), bool(files)
-    if files:
-        return True, 'Added Submission contains a verified AssignmentSubmissions download with a filename', False
+        return False, 'Explicit no-submission text', False
+
     if explicit:
         return True, 'Explicit affirmative submission status', False
-    return False, 'No verified submission; label or filename text alone is insufficient', True
+
+    return (
+        False,
+        'No verified submission; label or filename text alone is insufficient',
+        True
+    )
 
 
 def action_evidence(cell, page_url):

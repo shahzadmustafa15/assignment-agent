@@ -5,7 +5,7 @@ from email import policy
 from email.parser import BytesParser
 import json
 from unittest.mock import Mock
-
+import sqlite3
 import pytest
 
 from app import email_notifications as mail
@@ -23,7 +23,7 @@ NOW = datetime(2030, 9, 16, 12, tzinfo=LOCAL_TIMEZONE)
 @pytest.fixture
 def sender(monkeypatch):
     monkeypatch.setenv('ALERT_EMAIL', 'alerts@example.com')
-    send = Mock()
+    send = Mock(return_value='synthetic-gmail-message-id')
     monkeypatch.setattr(mail, 'send_email', send)
     return send
 
@@ -74,9 +74,16 @@ def test_new_assignment_content_and_dedup(database, sender):
     queue(database, a, 'NEW_ASSIGNMENT')
     mail.deliver_pending(Database(database.path), NOW)
     sender.assert_called_once()
-    subject, body = sender.call_args.args
-    assert subject == 'New Bahria Assignment — Artificial Intelligence Lab'
-    for value in ('New assignment detected.', 'Lab 05', 'September 17, 2030', 'Not Submitted', a.lms_url):
+    subject, body = sender.call_args.args[:2]
+    assert subject == 'New Assignment — Lab 05'
+
+    for value in (
+        'A new assignment has been detected on your Bahria LMS.',
+        'Assignment: Lab 05',
+        'Course: Artificial Intelligence Lab',
+        'Not Submitted',
+        'Please verify your submission through Bahria LMS.',
+    ):
         assert value in body
     with database._connect() as c:
         event = c.execute('SELECT * FROM notification_events').fetchone()
@@ -91,9 +98,12 @@ def test_deadline_emails_and_duplicate_prevention(database, sender, days, kind):
     check_reminders(database, desktop, NOW)
     check_reminders(database, desktop, NOW)
     sender.assert_called_once()
-    subject, body = sender.call_args.args
+    subject, body = sender.call_args.args[:2]
     assert subject == f'Assignment Due {kind} — Lab 05'
-    assert 'Course: Artificial Intelligence Lab' in body and 'Submission status: Not Submitted' in body
+    assert 'Course: Artificial Intelligence Lab' in body
+    assert 'Assignment: Lab 05' in body
+    assert 'Status: Not Submitted' in body
+    assert 'Please verify your submission through Bahria LMS.' in body
     desktop.send.assert_called_once()
 
 
@@ -118,10 +128,10 @@ def test_two_days_only_and_no_replay_after_submission(database, sender):
     a = add(database)
     for days in (-2, 0, 1, 2):
         check_reminders(database, Mock(), NOW + timedelta(days=days))
-    assert sender.call_count == 2
+    assert sender.call_count == 3
     database.mark_submitted(a.id)
     check_reminders(database, Mock(), NOW + timedelta(days=1))
-    assert sender.call_count == 2
+    assert sender.call_count == 3
 
 
 def test_email_failure_does_not_block_desktop_or_retry(database, sender, caplog):
@@ -168,24 +178,46 @@ def test_test_email_missing_recipient(capsys):
 
 def test_auth_email_cooldown(database, sender):
     epoch = NOW.timestamp()
-    mail.notify_auth_expired(database.path, 'fingerprint', epoch)
-    mail.notify_auth_expired(database.path, 'fingerprint', epoch + 1800)
+    mail.notify_auth_expired(database.path, 'fingerprint', epoch,student_id='shahzad')
+    mail.notify_auth_expired(database.path, 'fingerprint', epoch + 1800,student_id='shahzad')
     sender.assert_called_once()
     assert sender.call_args.args[0] == 'Bahria LMS Login Required'
-    assert 'python -m app.main lms-auth' in sender.call_args.args[1]
-    mail.notify_auth_expired(database.path, 'fingerprint', epoch + 86400)
+    # assert 'python -m app.main lms-auth' in sender.call_args.args[1]
+    assert 'python -m app.main student-auth shahzad' in sender.call_args.args[1]
+    mail.notify_auth_expired(database.path, 'fingerprint', epoch + 86400,student_id='shahzad')
     assert sender.call_count == 2
 
 
 def test_disabled_email_no_retrospective_new_events(database, monkeypatch):
+    from app.students import get_student
+
     send = Mock()
     monkeypatch.setattr(mail, 'send_email', send)
+
     a = add(database)
     queue(database, a, 'NEW_ASSIGNMENT')
-    monkeypatch.setenv('ALERT_EMAIL', 'alerts@example.com')
+
+    with database._connect() as connection:
+        connection.execute(
+            "UPDATE students SET enabled=0 WHERE id=?",
+            ('shahzad',),
+        )
+
     mail.deliver_pending(database, NOW)
+
     send.assert_not_called()
 
+    with database._connect() as connection:
+        event = connection.execute(
+            """
+            SELECT state
+            FROM notification_events
+            WHERE assignment_id=? AND event_type='NEW_ASSIGNMENT'
+            """,
+            (a.id,),
+        ).fetchone()
+
+    assert event['state'] == 'cancelled'
 
 def test_ambiguous_send_not_retried(monkeypatch):
     monkeypatch.setenv('ALERT_EMAIL', 'alerts@example.com')
@@ -197,3 +229,78 @@ def test_ambiguous_send_not_retried(monkeypatch):
         mail.send_test_email()
     assert 'SECRET' not in str(error.value)
     request.execute.assert_called_once()
+
+def test_notification_events_migrate_old_schema(tmp_path):
+    connection = sqlite3.connect(tmp_path / "legacy.db")
+    connection.row_factory = sqlite3.Row
+
+    try:
+        connection.execute("""
+            CREATE TABLE notification_events (
+                event_key TEXT NOT NULL,
+                assignment_id INTEGER,
+                student_id TEXT,
+                channel TEXT NOT NULL CHECK(channel = 'gmail'),
+                event_type TEXT NOT NULL,
+                deadline TEXT NOT NULL DEFAULT '',
+                previous_deadline TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(state IN (
+                        'pending', 'attempted', 'sent',
+                        'failed', 'cancelled'
+                    )),
+                attempted_at TEXT,
+                sent_at TEXT,
+                PRIMARY KEY(event_key, channel)
+            )
+        """)
+
+        connection.execute("""
+            INSERT INTO notification_events (
+                event_key, channel, event_type, state
+            )
+            VALUES ('legacy-event', 'gmail', 'NEW_ASSIGNMENT', 'pending')
+        """)
+
+        mail.initialize_events(connection)
+        mail.initialize_events(connection)
+
+        connection.commit()
+        connection.close()
+
+        connection = sqlite3.connect(tmp_path / "legacy.db")
+        connection.row_factory = sqlite3.Row
+
+        columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(notification_events)"
+            )
+        }
+
+        assert {
+            "created_at",
+            "recipient_email",
+            "gmail_message_id",
+            "error_type",
+            "error_message",
+        }.issubset(columns)
+
+        event = connection.execute(
+            """
+            SELECT *
+            FROM notification_events
+            WHERE event_key='legacy-event'
+            """
+        ).fetchone()
+
+        assert event["state"] == "pending"
+        assert event["event_type"] == "NEW_ASSIGNMENT"
+        assert event["created_at"] == ""
+        assert event["recipient_email"] is None
+        assert event["gmail_message_id"] is None
+        assert event["error_type"] is None
+        assert event["error_message"] is None
+
+    finally:
+        connection.close()

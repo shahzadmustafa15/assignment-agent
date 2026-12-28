@@ -1,5 +1,5 @@
 from datetime import timedelta
-
+from app.students import add_student
 from app.config import load_settings
 from app.database import Database
 from app.main import main
@@ -11,6 +11,7 @@ def test_cli_commands(tmp_path, capsys):
     assert main([]) == 0
     assert "Phase 3" in capsys.readouterr().out
     database = Database(load_settings().database_path)
+    add_student(database, "Test Student", "student@example.edu", "shahzad")
     future = database.create_assignment(Assignment(course="Synthetic", title="Future task",
                                                    deadline=utc_now() + timedelta(days=2)))
     past = database.create_assignment(Assignment(course="Synthetic", title="Past task",
@@ -57,6 +58,7 @@ def test_notification_and_summary_commands(monkeypatch, capsys):
     assert main(["daily-summary", "--notify"]) == 0
     send.assert_called_once()
     database = Database(load_settings().database_path)
+    add_student(database, "Test Student", "student@example.edu", "shahzad")
     database.create_assignment(Assignment(course="Synthetic", title="Notify task",
                                           deadline=utc_now() + timedelta(minutes=30)))
     send.reset_mock()

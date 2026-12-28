@@ -8,6 +8,8 @@ import json
 import pytest
 
 from app.database import Database
+from app.students import add_student, get_student
+
 from app.lms import courses
 from app.lms.base import LMSError, LMSSettings
 from app.lms.extraction import HEADERS
@@ -102,6 +104,51 @@ def test_discover_multiple_courses_from_mocked_page():
     assert [call.args[0] for call in page.goto.call_args_list] == [TARGET['url'], ROOT + 'Dashboard.php', ROOT + 'Assignments.php']
 
 
+
+def test_discovery_resolves_semester_by_label_when_page_ids_differ():
+    page, state = mocked_page()
+    original_goto = page.goto.side_effect
+    assignment_visits = 0
+
+    def goto(url, **kwargs):
+        nonlocal assignment_visits
+        result = original_goto(url, **kwargs)
+
+        if url.endswith('/Assignments.php'):
+            assignment_visits += 1
+            if assignment_visits == 2:
+                for item in state['semester']['options']:
+                    item['value'] = 'assign-' + item['value']
+                state['semester']['value'] = 'assign-fall'
+
+        return result
+
+    page.goto.side_effect = goto
+    found = courses.discover_courses(
+        Mock(new_page=Mock(return_value=page)),
+        TARGET,
+    )
+
+    assert len(found) == len(NAMES)
+    assert state['semester']['value'] == 'assign-fall'
+    assert all(c.semester_value == 'Fall-2026' for c in found)
+
+
+def test_fetch_resolves_semester_by_label_not_stale_internal_id():
+    page, state = mocked_page()
+
+    for item in state['semester']['options']:
+        item['value'] = 'assign-' + item['value']
+    state['semester']['value'] = 'assign-old'
+
+    result = courses.fetch_course_table(
+        Mock(new_page=Mock(return_value=page)),
+        course(NAMES[1], 'c1'),
+    )
+
+    assert state['semester']['value'] == 'assign-fall'
+    assert result['course'] == NAMES[1]
+
 def test_current_semester_not_historical_selection_or_option_order():
     data = snapshot()
     data['semester']['value'] = 'old'
@@ -158,7 +205,6 @@ def test_changed_course_handler_stops_safely():
 def test_filters_exact_names_or_codes(include, exclude, expected):
     assert courses.course_filter(replace(course(), code='CS101'), include, exclude) is expected
 
-
 @pytest.fixture
 def scanner(tmp_path, monkeypatch):
     found = [course(name, 'c' + str(i)) for i, name in enumerate(NAMES)]
@@ -167,8 +213,20 @@ def scanner(tmp_path, monkeypatch):
     monkeypatch.setattr(courses, 'fetch_course_table', fetch)
     notifier = Mock()
     path = tmp_path / 'data.sqlite'
+
     def run(**kwargs):
+        if not kwargs.get('dry_run', False) and not kwargs.get('discover_only', False):
+            database = Database(path)
+            if get_student(database, 'shahzad') is None:
+                add_student(
+                    database,
+                    'Test Student',
+                    'student@example.edu',
+                    'shahzad',
+                )
+
         return courses.scan_courses(Mock(), TARGET, path, notifier, **kwargs)
+
     return found, fetch, notifier, path, run
 
 
@@ -263,9 +321,20 @@ def test_filters_skip_without_navigation(scanner):
     assert result['courses_scanned'] == 1 and result['courses_skipped'] == 2
     fetch.assert_called_once()
 
-
 def seed_unknown(path, *, name='Unknown course', title='Unique legacy task', with_id=False):
+    db = Database(path)
+    if get_student(db, 'shahzad') is None:
+        add_student(db, 'Test Student', 'student@example.edu', 'shahzad')
+
     data = table(name, title)
+    records, _ = parse_assignment_table(data)
+    record = records[0]
+    if with_id:
+        record.metadata['course_context'] = course().metadata()
+    saved, _ = LMSStorage(path).import_record(record)
+    LMSStorage(path).notify_pending(lambda _: None)
+    return saved
+
     records, _ = parse_assignment_table(data)
     record = records[0]
     if with_id:
@@ -320,6 +389,9 @@ def test_exact_gmail_match_still_preserved(scanner):
     _, _, notifier, path, run = scanner
     records, _ = parse_assignment_table(table())
     db = Database(path)
+    if get_student(db, 'shahzad') is None:
+        add_student(db, 'Test Student', 'student@example.edu', 'shahzad')
+
     old = db.create_assignment(replace(records[0].assignment, source=Source.GMAIL, external_message_id='gmail-message'))
     result = run()
     assert result['existing'] == 1 and result['new'] == 2
